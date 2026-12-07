@@ -33,17 +33,22 @@ func initDialTuning() {
 // tag 只用于日志区分调用方（如 "[http]"、"[http] CONNECT"、"[socks5]"）。
 // 返回已建立的连接，以及该连接实际使用的出口地址（已加方括号）。
 func dialWithRandomIPv6(ctx context.Context, tag, network, addr string) (net.Conn, string, error) {
-	// 目标是 IPv4 字面量（SOCKS5 常见）时无法用 IPv6 出口地址绑定，直接走默认路由，
-	// 否则会报 "no suitable address found" 并且白白重试三次。
-	if host, _, err := net.SplitHostPort(addr); err == nil {
-		if ip := net.ParseIP(host); ip != nil && ip.To4() != nil {
-			conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
-			if err != nil {
-				log.Printf("%s dial %s via ipv4 failed: %v", tag, addr, err)
-				return nil, "", err
-			}
-			return conn, "ipv4", nil
+	// 目标没有 IPv6 地址时，随机 IPv6 出口不可用：LocalAddr 是池内的 IPv6 地址，
+	// Go 拿它去连 IPv4 目标会直接报 "no suitable address found"，无论重试多少次都一样。
+	// 典型目标：B 站风控指纹域名 hdaa.shuzilm.cn（只有 A 记录）——指纹取不到时
+	// 前端会静默放弃发布，评论表现为「点击无反应、也不出 captcha」。
+	// 这类目标回落到宿主默认路由（IPv4），IPv6 池本就不覆盖它们。
+	host, _, splitErr := net.SplitHostPort(addr)
+	if splitErr != nil {
+		// 不带端口的目标无法拨号，保留原始目标交给后面的解析/拨号报出可读错误
+		host = addr
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.To4() != nil {
+			return dialViaDefaultRoute(ctx, tag, network, addr)
 		}
+	} else if !hostHasIPv6Addr(ctx, tag, host) {
+		return dialViaDefaultRoute(ctx, tag, network, addr)
 	}
 
 	var lastErr error
@@ -97,4 +102,37 @@ func dialWithRandomIPv6(ctx context.Context, tag, network, addr string) (net.Con
 	// 立刻让 monitor 复查一次，而不是等下一个定时周期。
 	requestPoolRecheck()
 	return nil, "", lastErr
+}
+
+// hostHasIPv6Addr 解析域名，判断是否存在 IPv6（AAAA）地址。
+// 解析失败时按「有 IPv6」处理：真正的拨号会再次解析并给出可读错误，
+// 避免 DNS 瞬时抖动把本可走代理的请求错误地切到默认路由（IPv4 直连）。
+func hostHasIPv6Addr(ctx context.Context, tag, host string) bool {
+	lookupCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	if err != nil {
+		log.Printf("%s resolve %s failed: %v", tag, host, err)
+		return true
+	}
+	for _, addr := range addrs {
+		if addr.IP.To4() == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// dialViaDefaultRoute 目标只有 IPv4 地址时的兜底：无法绑定 IPv6 出口源地址，
+// 只能走宿主默认路由（IPv4）。出口 IP 不受 IPv6 池控制，但这类目标本就不在池的能力范围内。
+func dialViaDefaultRoute(ctx context.Context, tag, network, addr string) (net.Conn, string, error) {
+	start := time.Now()
+	conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+	if err != nil {
+		log.Printf("%s dial %s via default route failed: %v", tag, addr, err)
+		return nil, "", err
+	}
+	debugLog("%s dial %s via default route -> %s, dial in %s", tag, addr,
+		conn.RemoteAddr(), time.Since(start).Round(time.Millisecond))
+	return conn, "default", nil
 }
