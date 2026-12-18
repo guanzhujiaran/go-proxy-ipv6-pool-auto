@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -122,16 +123,25 @@ func listIPv6Addrs(iface string) []ipv6AddrInfo {
 	return parseIPv6Addrs(out)
 }
 
+// errNoUsablePublicIPv6 表示当前没有可用公网 IPv6 前缀。
+// monitor 收到它时保留上一可用前缀并快速重试；绝不返回内网 ULA 让所有出口 NAT 成同一地址。
+var errNoUsablePublicIPv6 = errors.New("没有可用的公网 IPv6 前缀（已排除 deprecated/tentative/dadfailed 与虚拟网卡地址）")
+
 // selectPoolAddress 从候选里挑一个可用于池前缀的地址。
 // 排除项（换前缀后继续用旧地址就是「全部出口 i/o timeout」的直接原因）：
 //   - deprecated：前缀正在作废，CPE 已经不再为它转发回程；
-//   - tentative / dadfailed：地址还在做重复地址检测 / 检测失败，绑上去也拨不通。
+//   - tentative / dadfailed：地址还在做重复地址检测 / 检测失败，绑上去也拨不通；
+//   - 虚拟网卡（docker / br- / veth …）：地址多是不出网的 ULA，选它等于把池指向
+//     内网网段，所有出口被 NAT 成同一地址，直播抽奖立刻熔断（2026-12-17 事故）。
 //
 // 稳定地址（非 temporary）优先，只有临时地址时退回临时地址——两者前缀相同。
 func selectPoolAddress(list []ipv6AddrInfo, match func(net.IP) bool) (ipv6AddrInfo, bool) {
 	var fallback *ipv6AddrInfo
 	for i := range list {
 		info := list[i]
+		if isVirtualIface(info.iface) {
+			continue
+		}
 		if !match(info.ip) || info.deprecated || info.tentative || info.dadFailed {
 			continue
 		}
@@ -161,7 +171,11 @@ func maskCIDR(addr string, ones int) (string, error) {
 }
 
 // currentPoolPrefix 当前可用的池前缀（已掩码）与其来源地址。
-// netIf 由 resolveNetIf 探测；探测不到时退化为遍历全部网卡，最后才用外部回显服务兜底。
+// netIf 由 resolveNetIf 探测；探测不到时退化为遍历全部物理网卡，最后才用外部回显服务兜底。
+//
+// 关键约束（2026-12-17 事故后）：**绝不返回内网 ULA 前缀**。公网地址处于
+// deprecated/tentative 或只剩 docker 网桥 ULA 时返回 errNoUsablePublicIPv6，
+// monitor 据此保留上一可用前缀并快速重试，不写 netlink、不打断浏览器连接。
 func currentPoolPrefix() (string, string, error) {
 	if netIf != "" {
 		if info, ok := selectPoolAddress(listIPv6Addrs(netIf), isPublicIPv6); ok {
@@ -172,7 +186,7 @@ func currentPoolPrefix() (string, string, error) {
 			log.Printf("从网卡 %s 获取到公网 IPv6 地址: %s（前缀 %s）", info.iface, info.ip, cidr)
 			return cidr, info.ip.String(), nil
 		}
-		log.Printf("网卡 %s 上没有可用公网 IPv6（已排除 deprecated/tentative/dadfailed 地址）", netIf)
+		log.Printf("网卡 %s 上没有可用公网 IPv6（已排除 deprecated/tentative/dadfailed 与虚拟网卡地址）", netIf)
 	}
 
 	if info, ok := selectPoolAddress(listIPv6Addrs(""), isPublicIPv6); ok {
@@ -184,21 +198,22 @@ func currentPoolPrefix() (string, string, error) {
 		return cidr, info.ip.String(), nil
 	}
 
-	// 实在没有公网地址时退回内网 ULA 前缀：网络可通，但所有出口会被 NAT 成同一地址
-	if info, ok := selectPoolAddress(listIPv6Addrs(""), isPrivateIPv6); ok {
-		cidr, err := maskCIDR(info.ip.String(), prefixLen)
-		if err != nil {
-			return "", "", err
-		}
-		log.Printf("警告：网卡 %s 上只有内网 IPv6 地址 %s，出口地址会被 NAT 成同一地址（需要宿主机具备公网 IPv6 前缀）",
-			info.iface, info.ip)
-		return cidr, info.ip.String(), nil
-	}
-
+	// 外网回显兜底：只接受公网地址（ik LINK-LOCAL / ULA 一律不进池）。
 	log.Println("本地网卡未找到公网 IPv6 地址，尝试从外部服务获取...")
 	addr, err := getIPv6FromService()
 	if err != nil {
+		// 有旧前缀就保留它快速重试，不因为回显服务临时故障切到内网地址。
+		if pool.CIDR() != "" {
+			return "", "", errNoUsablePublicIPv6
+		}
 		return "", "", err
+	}
+	ip := net.ParseIP(addr)
+	if ip == nil || !isPublicIPv6(ip) {
+		if pool.CIDR() != "" {
+			return "", "", errNoUsablePublicIPv6
+		}
+		return "", "", fmt.Errorf("外部服务返回的不是公网 IPv6 地址: %s", addr)
 	}
 	cidr, err := maskCIDR(addr, prefixLen)
 	if err != nil {
@@ -213,11 +228,6 @@ func isPublicIPv6(ip net.IP) bool {
 		return false
 	}
 	return !ip.IsPrivate()
-}
-
-// isPrivateIPv6 判断是否为 IPv6 内网地址（ULA fc00::/7）
-func isPrivateIPv6(ip net.IP) bool {
-	return ip.To4() == nil && ip.IsGlobalUnicast() && ip.IsPrivate()
 }
 
 // findIPv6OnInterfaceName 在指定网卡上查找满足条件的 IPv6 地址（含已废弃/临时地址，

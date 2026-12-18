@@ -98,6 +98,38 @@ func TestMaskCIDR(t *testing.T) {
 	}
 }
 
+// addrShowDockerBridgeULA 复现 2026-12-17 事故：网卡上只剩 docker 网桥的 ULA 地址。
+const addrShowDockerBridgeULA = `8: br-acf2b41bbf72: inet6 fd4c:8489:2f46::1/64 scope global \       valid_lft forever preferred_lft forever
+2: eth0    inet6 2409:8a1e:2e93:4fe0:5cbb:f6ff:fe9e:eefa/64 scope global deprecated dynamic \       valid_lft 1500sec preferred_lft 0sec
+`
+
+// TestSelectPoolAddressSkipsVirtualIface 虚拟网卡地址（docker 网桥 ULA）永不作为池前缀。
+func TestSelectPoolAddressSkipsVirtualIface(t *testing.T) {
+	list := parseIPv6Addrs(addrShowDockerBridgeULA)
+	if len(list) != 2 {
+		t.Fatalf("应解析出 2 条地址，实际 %d", len(list))
+	}
+	if _, ok := selectPoolAddress(list, isPublicIPv6); ok {
+		t.Fatal("公网地址已 deprecated 时不应选出任何地址（docker 网桥 ULA 必须被排除）")
+	}
+	// 即使 ULA 出现在普通匹配里，虚拟网卡也必须被过滤掉。
+	if _, ok := selectPoolAddress(list[:1], func(net.IP) bool { return true }); ok {
+		t.Fatal("虚拟网卡上的地址不得作为池前缀")
+	}
+}
+
+// TestSelectPoolAddressAllowsPhysicalIface 物理网卡地址仍可被正常选中（防止过滤误伤）。
+func TestSelectPoolAddressAllowsPhysicalIface(t *testing.T) {
+	list := []ipv6AddrInfo{
+		{iface: "br-acf2b41bbf72", ip: net.ParseIP("fd4c:8489:2f46::1")},
+		{iface: "eth0", ip: net.ParseIP("2409:8a1e:2e93:4fe0::2")},
+	}
+	info, ok := selectPoolAddress(list, isPublicIPv6)
+	if !ok || info.iface != "eth0" {
+		t.Fatalf("应选物理网卡 eth0 的公网地址，实际 %+v ok=%v", info, ok)
+	}
+}
+
 // TestParseStaleExitAddress 残留清理只认 nodad 且非 dynamic 的地址，SLAAC 真实地址必须保留。
 func TestParseStaleExitAddress(t *testing.T) {
 	list := parseIPv6Addrs(addrShowStaleExitAddress)
